@@ -1,0 +1,9 @@
+node_modules/
+playwright-report/
+healing-reports/
+test-results/
+data/crm-store.json
+data/*.db
+data/*.db-*
+data/uploads/
+.env
