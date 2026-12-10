@@ -7,7 +7,10 @@
     "test": "playwright test",
     "test:e2e": "playwright test tests/e2e/crm-full-flow.spec.ts",
     "test:healing": "playwright test tests/e2e/crm-self-healing.spec.ts",
-    "test:unit": "node --experimental-strip-types --test tests/unit/self-healing.test.ts",
+    "test:unit": "node --experimental-strip-types --test tests/unit/self-healing.test.ts tests/unit/workflows.test.ts tests/unit/auto-patch.test.ts tests/unit/openapi-diff.test.ts",
+    "test:perf": "node --experimental-strip-types --experimental-sqlite src/qa/perf-benchmark.ts",
+    "heal:apply": "node --experimental-strip-types src/healing/auto-patch.ts",
+    "qa:dashboard": "node --experimental-strip-types src/qa/build-dashboard.ts",
     "test:report": "playwright show-report"
   },
   "keywords": [

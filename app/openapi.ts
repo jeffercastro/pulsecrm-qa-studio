@@ -200,6 +200,86 @@ export function buildOpenApiSpec(port: number) {
           },
         },
       },
+      '/api/automations': {
+        get: {
+          tags: ['crm-automations'],
+          summary: 'List workflow automation rules and recent execution runs',
+          operationId: 'listAutomations',
+          responses: {
+            '200': {
+              description: 'Automation rules and run history',
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    required: ['rules', 'runs'],
+                    properties: {
+                      rulesCount: { type: 'integer' },
+                      runsCount: { type: 'integer' },
+                      rules: { type: 'array', items: { type: 'object' } },
+                      runs: { type: 'array', items: { type: 'object' } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        post: {
+          tags: ['crm-automations'],
+          summary: 'Create a new workflow automation rule',
+          operationId: 'createAutomation',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['name', 'triggerEvent', 'conditionType', 'actionType'],
+                  properties: {
+                    name: { type: 'string' },
+                    triggerEvent: { type: 'string', enum: ['client_created', 'client_updated'] },
+                    conditionType: { type: 'string', enum: ['deal_gte', 'deal_lte', 'status_eq', 'industry_eq', 'always'] },
+                    conditionValue: { type: 'string' },
+                    actionType: { type: 'string', enum: ['set_status', 'add_note', 'promote_vip_and_note'] },
+                    actionValue: { type: 'string' },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            '201': { description: 'Created automation rule' },
+          },
+        },
+      },
+      '/api/qa/summary': {
+        get: {
+          tags: ['crm-qa-studio'],
+          summary: 'Get live consolidated QA Studio summary (Self-Healing, Performance SLAs, a11y, Visual Snapshots)',
+          operationId: 'getQaSummary',
+          responses: {
+            '200': {
+              description: 'Consolidated QA metrics',
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    required: ['healing', 'openapi', 'visualSnapshots'],
+                    properties: {
+                      healing: { type: 'object' },
+                      perf: { type: 'object' },
+                      a11y: { type: 'object' },
+                      openapi: { type: 'object' },
+                      visualSnapshots: { type: 'array', items: { type: 'object' } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
       '/api/clients/{id}': {
         get: {
           tags: ['crm-clients'],

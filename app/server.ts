@@ -18,8 +18,97 @@ import {
   UPLOADS_DIR,
 } from './store.ts';
 import type { ClientStatus, NoteType } from './store.ts';
+import { VALID_ACTIONS, VALID_CONDITIONS, VALID_TRIGGERS } from './workflows.ts';
 import { buildOpenApiSpec } from './openapi.ts';
 import { renderAppPage, renderLoginPage } from './ui.ts';
+import { runPerfBenchmark } from '../src/qa/perf-benchmark.ts';
+import { runAutoPatchCli } from '../src/healing/auto-patch.ts';
+import { buildQaDashboard } from '../src/qa/build-dashboard.ts';
+
+const QA_REPORTS_DIR = path.resolve(process.cwd(), 'qa-reports');
+const HEALING_REPORTS_DIR = path.resolve(process.cwd(), 'healing-reports');
+const OPENAPI_BASELINE_PATH = path.resolve(process.cwd(), 'tests/contracts/openapi-baseline.json');
+
+const STATIC_MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.diff': 'text/plain; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+};
+
+function serveSafeStaticFile(res: http.ServerResponse, baseDir: string, relUrlPath: string): void {
+  const cleaned = decodeURIComponent(relUrlPath).replace(/^\/+/, '');
+  const resolved = path.resolve(baseDir, cleaned);
+  if (!resolved.startsWith(baseDir + path.sep) && resolved !== baseDir) {
+    return sendJson(res, 403, { error: 'Acceso denegado.' });
+  }
+  if (!fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
+    return sendJson(res, 404, { error: 'Reporte o archivo no encontrado.' });
+  }
+  const ext = path.extname(resolved).toLowerCase();
+  res.writeHead(200, {
+    'Content-Type': STATIC_MIME[ext] || 'application/octet-stream',
+    'Cache-Control': 'no-cache',
+  });
+  fs.createReadStream(resolved).pipe(res);
+}
+
+function readJsonFileSafe<T>(filePath: string, fallback: T): T {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+  } catch {
+    return fallback;
+  }
+}
+
+function buildQaSummaryPayload() {
+  const healingEvents = readJsonFileSafe<any[]>(path.join(HEALING_REPORTS_DIR, 'self-healing-report.json'), []);
+  const perf = readJsonFileSafe<any>(path.join(QA_REPORTS_DIR, 'perf-report.json'), null);
+  const a11y = readJsonFileSafe<any>(path.join(QA_REPORTS_DIR, 'a11y-report.json'), null);
+  const openapi = readJsonFileSafe<any>(OPENAPI_BASELINE_PATH, null);
+  const diffPath = path.join(HEALING_REPORTS_DIR, 'suggested-patch.diff');
+  const patchDiff = fs.existsSync(diffPath) ? fs.readFileSync(diffPath, 'utf-8').trim() : '';
+
+  const shotsDir = path.join(QA_REPORTS_DIR, 'visual-snapshots');
+  const visualSnapshots = fs.existsSync(shotsDir)
+    ? fs
+        .readdirSync(shotsDir)
+        .filter((f) => f.endsWith('.png'))
+        .map((f) => ({ name: f.replace('.png', ''), url: `/qa-assets/visual-snapshots/${f}` }))
+    : [];
+
+  const avgConfidence = healingEvents.length
+    ? Math.round(healingEvents.reduce((s, e) => s + Number(e.confidencePct || 0), 0) / healingEvents.length)
+    : 0;
+
+  return {
+    generatedAt: new Date().toISOString(),
+    healing: {
+      count: healingEvents.length,
+      avgConfidence,
+      events: healingEvents.slice(0, 20),
+      patchDiff,
+      reportUrl: fs.existsSync(path.join(HEALING_REPORTS_DIR, 'self-healing-report.html'))
+        ? '/healing-assets/self-healing-report.html'
+        : null,
+    },
+    perf,
+    a11y,
+    openapi: {
+      version: openapi?.openapi || '3.0.3',
+      pathCount: openapi?.paths ? Object.keys(openapi.paths).length : 0,
+      hasBaseline: Boolean(openapi),
+    },
+    visualSnapshots,
+    dashboardUrl: fs.existsSync(path.join(QA_REPORTS_DIR, 'index.html')) ? '/qa-assets/index.html' : null,
+  };
+}
 
 const PORT = Number(process.env.CRM_PORT) || 4100;
 const VALID_STATUSES: ClientStatus[] = ['lead', 'active', 'vip', 'inactive'];
@@ -161,6 +250,12 @@ export function createCrmServer(): http.Server {
       });
       return fs.createReadStream(fullPath).pipe(res);
     }
+    if (method === 'GET' && pathname.startsWith('/qa-assets/')) {
+      return serveSafeStaticFile(res, QA_REPORTS_DIR, pathname.slice('/qa-assets/'.length));
+    }
+    if (method === 'GET' && pathname.startsWith('/healing-assets/')) {
+      return serveSafeStaticFile(res, HEALING_REPORTS_DIR, pathname.slice('/healing-assets/'.length));
+    }
 
     // ─── Auth API ───────────────────────────────────────────────────────────
     if (method === 'POST' && pathname === '/api/auth/register') {
@@ -229,6 +324,106 @@ export function createCrmServer(): http.Server {
       const limit = Number(url.searchParams.get('limit')) || 40;
       const items = crmStore.listAuditLogs(Math.min(100, Math.max(1, limit)));
       return sendJson(res, 200, { count: items.length, items });
+    }
+
+    // ─── Integrated QA Studio API ───────────────────────────────────────────
+    if (method === 'GET' && pathname === '/api/qa/summary') {
+      return sendJson(res, 200, buildQaSummaryPayload());
+    }
+
+    if (method === 'POST' && pathname === '/api/qa/run-perf') {
+      try {
+        const perfReport = await runPerfBenchmark();
+        buildQaDashboard();
+        crmStore.logAudit(
+          session.email,
+          'QA_PERF_RUN',
+          'qa',
+          'perf',
+          `Benchmark API ejecutado: ${perfReport.allPassed ? 'SLA PASS' : 'SLA FAIL'} (${perfReport.endpoints.length} endpoints)`
+        );
+        return sendJson(res, 200, { status: 'ok', perf: perfReport, summary: buildQaSummaryPayload() });
+      } catch (e: any) {
+        return sendJson(res, 500, { error: e?.message || 'Error ejecutando benchmark de performance.' });
+      }
+    }
+
+    if (method === 'POST' && pathname === '/api/qa/run-autopatch') {
+      try {
+        const result = runAutoPatchCli(['--min=80']);
+        buildQaDashboard();
+        const patchedCount = result.plans.reduce((s, p) => s + p.replacements.length, 0);
+        crmStore.logAudit(
+          session.email,
+          'QA_AUTOPATCH_DRYRUN',
+          'qa',
+          'healing',
+          `Auto-Patch CLI (dry-run): ${patchedCount} selectores sugeridos en ${result.plans.length} archivos`
+        );
+        return sendJson(res, 200, {
+          status: 'ok',
+          filesMatched: result.plans.length,
+          selectorsPatched: patchedCount,
+          summary: buildQaSummaryPayload(),
+        });
+      } catch (e: any) {
+        return sendJson(res, 400, { error: e?.message || 'No se encontró reporte de Self-Healing.' });
+      }
+    }
+
+    // ─── Workflows / Automation Rules API ───────────────────────────────────
+    if (method === 'GET' && pathname === '/api/automations') {
+      const rules = crmStore.listAutomationRules();
+      const runs = crmStore.listAutomationRuns(30);
+      return sendJson(res, 200, { rulesCount: rules.length, runsCount: runs.length, rules, runs });
+    }
+
+    if (method === 'POST' && pathname === '/api/automations') {
+      let body: any;
+      try { body = await readJsonBody(req); } catch { return sendJson(res, 400, { error: 'JSON inválido' }); }
+      if (!body.name || typeof body.name !== 'string' || body.name.trim().length < 2) {
+        return sendJson(res, 422, { error: 'El nombre de la regla es obligatorio (mín. 2 caracteres).' });
+      }
+      if (!VALID_TRIGGERS.includes(body.triggerEvent)) {
+        return sendJson(res, 422, { error: `triggerEvent inválido. Usa: ${VALID_TRIGGERS.join(', ')}` });
+      }
+      if (!VALID_CONDITIONS.includes(body.conditionType)) {
+        return sendJson(res, 422, { error: `conditionType inválido. Usa: ${VALID_CONDITIONS.join(', ')}` });
+      }
+      if (!VALID_ACTIONS.includes(body.actionType)) {
+        return sendJson(res, 422, { error: `actionType inválido. Usa: ${VALID_ACTIONS.join(', ')}` });
+      }
+      const created = crmStore.createAutomationRule(
+        {
+          name: body.name,
+          triggerEvent: body.triggerEvent,
+          conditionType: body.conditionType,
+          conditionValue: String(body.conditionValue ?? ''),
+          actionType: body.actionType,
+          actionValue: String(body.actionValue ?? ''),
+          enabled: body.enabled !== false,
+        },
+        session.email
+      );
+      return sendJson(res, 201, created);
+    }
+
+    const autoMatch = pathname.match(/^\/api\/automations\/([^/]+)$/);
+    if (autoMatch) {
+      const id = Number(autoMatch[1]);
+      if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'ID de regla inválido.' });
+      if (method === 'PUT') {
+        let body: any;
+        try { body = await readJsonBody(req); } catch { return sendJson(res, 400, { error: 'JSON inválido' }); }
+        const updated = crmStore.updateAutomationRule(id, body, session.email);
+        if (!updated) return sendJson(res, 404, { error: 'Regla no encontrada.' });
+        return sendJson(res, 200, updated);
+      }
+      if (method === 'DELETE') {
+        const ok = crmStore.deleteAutomationRule(id, session.email);
+        if (!ok) return sendJson(res, 404, { error: 'Regla no encontrada.' });
+        return sendJson(res, 200, { status: 'deleted', id });
+      }
     }
 
     // ─── Export CSV ─────────────────────────────────────────────────────────

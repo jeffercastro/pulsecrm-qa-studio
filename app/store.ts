@@ -9,6 +9,18 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  interpolateWorkflowTemplate,
+  isValidTargetStatus,
+  matchesAutomationCondition,
+} from './workflows.ts';
+import type {
+  AutomationActionType,
+  AutomationConditionType,
+  AutomationRule,
+  AutomationRun,
+  AutomationTrigger,
+} from './workflows.ts';
 
 export type ClientStatus = 'lead' | 'active' | 'vip' | 'inactive';
 export type NoteType = 'call' | 'email' | 'meeting' | 'note';
@@ -183,7 +195,60 @@ class CRMDatabase {
         detail TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS automation_rules (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        trigger_event TEXT NOT NULL,
+        condition_type TEXT NOT NULL,
+        condition_value TEXT NOT NULL DEFAULT '',
+        action_type TEXT NOT NULL,
+        action_value TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        run_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS automation_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        rule_id INTEGER NOT NULL,
+        rule_name TEXT NOT NULL,
+        client_id INTEGER NOT NULL,
+        client_name TEXT NOT NULL,
+        trigger_event TEXT NOT NULL,
+        action_summary TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
     `);
+    this.seedDefaultAutomationsIfEmpty();
+  }
+
+  private seedDefaultAutomationsIfEmpty(): void {
+    const row = this.db.prepare('SELECT COUNT(*) as cnt FROM automation_rules').get() as any;
+    if (Number(row.cnt) > 0) return;
+    const now = new Date().toISOString();
+    const ins = this.db.prepare(`
+      INSERT INTO automation_rules (name, trigger_event, condition_type, condition_value, action_type, action_value, enabled, run_count, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?)
+    `);
+    ins.run(
+      'Auto-promoción VIP (Deal ≥ $60k)',
+      'client_created',
+      'deal_gte',
+      '60000',
+      'promote_vip_and_note',
+      'Cuenta promovida automáticamente a VIP por valor de deal {{dealValue}} en {{company}}.',
+      now
+    );
+    ins.run(
+      'Onboarding automático al pasar a VIP',
+      'client_updated',
+      'status_eq',
+      'vip',
+      'add_note',
+      'Flujo de bienvenida VIP activado automáticamente para {{name}} ({{company}}).',
+      now
+    );
   }
 
   private seedIfEmpty(): void {
@@ -400,6 +465,7 @@ class CRMDatabase {
 
     const newId = Number(res.lastInsertRowid);
     this.logAudit(actorEmail, 'CREATE_CLIENT', 'client', String(newId), `Cliente registrado: ${input.name.trim()} (${input.company.trim()})`);
+    this.evaluateAutomations('client_created', newId, actorEmail);
     return this.getClient(newId)!;
   }
 
@@ -447,6 +513,7 @@ class CRMDatabase {
       );
 
     this.logAudit(actorEmail, 'UPDATE_CLIENT', 'client', String(id), `Cliente actualizado: ${patch.name || existing.name} (estado=${patch.status || existing.status})`);
+    this.evaluateAutomations('client_updated', id, actorEmail, existing.status);
     return this.getClient(id)!;
   }
 
@@ -493,6 +560,171 @@ class CRMDatabase {
       uploadedBy: actorEmail,
       createdAt: now,
     };
+  }
+
+  // ─── Workflows / Automation Rules Engine ─────────────────────────────────
+
+  private evaluateAutomations(
+    triggerEvent: AutomationTrigger,
+    clientId: number,
+    actorEmail: string,
+    previousStatus?: ClientStatus
+  ): void {
+    const rules = this.listAutomationRules().filter((r) => r.enabled && r.triggerEvent === triggerEvent);
+    if (rules.length === 0) return;
+
+    for (const rule of rules) {
+      const client = this.getClient(clientId);
+      if (!client) break;
+
+      // For status_eq on client_updated, only trigger when the status actually transitioned to that value
+      if (triggerEvent === 'client_updated' && rule.conditionType === 'status_eq' && previousStatus === client.status) {
+        continue;
+      }
+
+      if (!matchesAutomationCondition(client, rule.conditionType, rule.conditionValue)) {
+        continue;
+      }
+
+      const now = new Date().toISOString();
+      let summary = '';
+
+      if (rule.actionType === 'set_status') {
+        const target = rule.actionValue.trim().toLowerCase();
+        if (isValidTargetStatus(target) && client.status !== target) {
+          this.db.prepare('UPDATE clients SET status = ?, updated_at = ? WHERE id = ?').run(target, now, clientId);
+          summary = `Estado cambiado automáticamente a ${target.toUpperCase()}`;
+        } else {
+          continue;
+        }
+      } else if (rule.actionType === 'add_note') {
+        const msg = interpolateWorkflowTemplate(rule.actionValue || 'Nota automática de flujo.', client);
+        this.db
+          .prepare('INSERT INTO client_notes (client_id, type, content, author, created_at) VALUES (?, ?, ?, ?, ?)')
+          .run(clientId, 'note', msg, `Workflow · ${rule.name}`, now);
+        summary = `Nota agregada: "${msg.slice(0, 72)}"`;
+      } else if (rule.actionType === 'promote_vip_and_note') {
+        this.db.prepare('UPDATE clients SET status = ?, updated_at = ? WHERE id = ?').run('vip', now, clientId);
+        const updatedClient = { ...client, status: 'vip' as ClientStatus };
+        const msg = interpolateWorkflowTemplate(
+          rule.actionValue || 'Promovido automáticamente a VIP.',
+          updatedClient
+        );
+        this.db
+          .prepare('INSERT INTO client_notes (client_id, type, content, author, created_at) VALUES (?, ?, ?, ?, ?)')
+          .run(clientId, 'note', msg, `Workflow · ${rule.name}`, now);
+        summary = `Promovido a VIP + nota automática`;
+      }
+
+      this.db.prepare('UPDATE automation_rules SET run_count = run_count + 1 WHERE id = ?').run(rule.id);
+      this.db
+        .prepare(
+          `INSERT INTO automation_runs (rule_id, rule_name, client_id, client_name, trigger_event, action_summary, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(rule.id, rule.name, clientId, client.name, triggerEvent, summary, now);
+      this.logAudit(
+        actorEmail,
+        'AUTOMATION_RUN',
+        'workflow',
+        String(rule.id),
+        `Regla "${rule.name}" ejecutada en ${client.name}: ${summary}`
+      );
+    }
+  }
+
+  listAutomationRules(): AutomationRule[] {
+    const rows = this.db.prepare('SELECT * FROM automation_rules ORDER BY id DESC').all() as any[];
+    return rows.map((r) => ({
+      id: Number(r.id),
+      name: String(r.name),
+      triggerEvent: r.trigger_event as AutomationTrigger,
+      conditionType: r.condition_type as AutomationConditionType,
+      conditionValue: String(r.condition_value || ''),
+      actionType: r.action_type as AutomationActionType,
+      actionValue: String(r.action_value || ''),
+      enabled: Boolean(r.enabled),
+      runCount: Number(r.run_count || 0),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  createAutomationRule(
+    input: {
+      name: string;
+      triggerEvent: AutomationTrigger;
+      conditionType: AutomationConditionType;
+      conditionValue: string;
+      actionType: AutomationActionType;
+      actionValue: string;
+      enabled?: boolean;
+    },
+    actorEmail: string
+  ): AutomationRule {
+    const now = new Date().toISOString();
+    const enabledInt = input.enabled === false ? 0 : 1;
+    const res = this.db
+      .prepare(
+        `INSERT INTO automation_rules (name, trigger_event, condition_type, condition_value, action_type, action_value, enabled, run_count, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`
+      )
+      .run(
+        input.name.trim(),
+        input.triggerEvent,
+        input.conditionType,
+        String(input.conditionValue ?? '').trim(),
+        input.actionType,
+        String(input.actionValue ?? '').trim(),
+        enabledInt,
+        now
+      );
+    const id = Number(res.lastInsertRowid);
+    this.logAudit(actorEmail, 'CREATE_AUTOMATION', 'workflow', String(id), `Regla creada: ${input.name.trim()}`);
+    return this.listAutomationRules().find((r) => r.id === id)!;
+  }
+
+  updateAutomationRule(
+    id: number,
+    patch: Partial<{ enabled: boolean; name: string }>,
+    actorEmail: string
+  ): AutomationRule | null {
+    const existing = this.listAutomationRules().find((r) => r.id === id);
+    if (!existing) return null;
+    const nextEnabled = patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0;
+    const nextName = patch.name !== undefined ? patch.name.trim() : existing.name;
+    this.db.prepare('UPDATE automation_rules SET enabled = ?, name = ? WHERE id = ?').run(nextEnabled, nextName, id);
+    this.logAudit(
+      actorEmail,
+      'UPDATE_AUTOMATION',
+      'workflow',
+      String(id),
+      `Regla "${nextName}" ${nextEnabled ? 'activada' : 'pausada'}`
+    );
+    return this.listAutomationRules().find((r) => r.id === id) || null;
+  }
+
+  deleteAutomationRule(id: number, actorEmail: string): boolean {
+    const existing = this.listAutomationRules().find((r) => r.id === id);
+    if (!existing) return false;
+    this.db.prepare('DELETE FROM automation_rules WHERE id = ?').run(id);
+    this.logAudit(actorEmail, 'DELETE_AUTOMATION', 'workflow', String(id), `Regla eliminada: ${existing.name}`);
+    return true;
+  }
+
+  listAutomationRuns(limit = 30): AutomationRun[] {
+    const rows = this.db
+      .prepare('SELECT * FROM automation_runs ORDER BY id DESC LIMIT ?')
+      .all(limit) as any[];
+    return rows.map((r) => ({
+      id: Number(r.id),
+      ruleId: Number(r.rule_id),
+      ruleName: String(r.rule_name),
+      clientId: Number(r.client_id),
+      clientName: String(r.client_name),
+      triggerEvent: r.trigger_event as AutomationTrigger,
+      actionSummary: String(r.action_summary),
+      createdAt: String(r.created_at),
+    }));
   }
 
   // ─── Notes & Audit Trail ──────────────────────────────────────────────────

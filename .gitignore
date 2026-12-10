@@ -1,6 +1,7 @@
 node_modules/
 playwright-report/
 healing-reports/
+qa-reports/
 test-results/
 data/crm-store.json
 data/*.db
