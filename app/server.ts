@@ -111,6 +111,7 @@ function buildQaSummaryPayload() {
 }
 
 const PORT = Number(process.env.CRM_PORT) || 4100;
+const HOST = process.env.CRM_HOST || '127.0.0.1';
 const VALID_STATUSES: ClientStatus[] = ['lead', 'active', 'vip', 'inactive'];
 const VALID_NOTE_TYPES: NoteType[] = ['call', 'email', 'meeting', 'note'];
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024; // 2 MB
@@ -615,8 +616,8 @@ export function createCrmServer(): http.Server {
 const isDirectRun = process.argv[1] && process.argv[1].endsWith('server.ts');
 if (isDirectRun) {
   const server = createCrmServer();
-  server.listen(PORT, '127.0.0.1', () => {
-    console.log(`PulseCRM v2 (SQLite) running at http://127.0.0.1:${PORT}/login`);
-    console.log(`OpenAPI 3.0 spec:               http://127.0.0.1:${PORT}/openapi.json`);
+  server.listen(PORT, HOST, () => {
+    console.log(`PulseCRM v2 (SQLite) running at http://${HOST}:${PORT}/login`);
+    console.log(`OpenAPI 3.0 spec:               http://${HOST}:${PORT}/openapi.json`);
   });
 }

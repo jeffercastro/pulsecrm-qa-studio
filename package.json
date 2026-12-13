@@ -11,6 +11,7 @@
     "test:perf": "node --experimental-strip-types --experimental-sqlite src/qa/perf-benchmark.ts",
     "heal:apply": "node --experimental-strip-types src/healing/auto-patch.ts",
     "qa:dashboard": "node --experimental-strip-types src/qa/build-dashboard.ts",
+    "qa:all": "node --experimental-strip-types src/qa/run-all.ts",
     "test:report": "playwright show-report"
   },
   "keywords": [

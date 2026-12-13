@@ -1,0 +1,12 @@
+node_modules/
+playwright-report/
+healing-reports/
+qa-reports/
+test-results/
+docs/
+.git/
+.github/
+data/*.db
+data/*.db-*
+data/uploads/
+.env
