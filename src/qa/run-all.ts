@@ -19,6 +19,7 @@ interface Stage {
 }
 
 const stages: Stage[] = [
+  { name: 'TypeScript Type Check', script: 'typecheck' },
   { name: 'Unit Tests', script: 'test:unit' },
   { name: 'Playwright Full QA Suite', script: 'test' },
   { name: 'API Performance & SLA Benchmark', script: 'test:perf' },

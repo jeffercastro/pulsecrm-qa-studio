@@ -1,6 +1,7 @@
 {
   "name": "crm-qa-studio",
   "version": "1.0.0",
+  "type": "module",
   "description": "Full-stack Client Registration CRM (Auth, CRUD, Notes, OpenAPI 3.0) with Self-Healing Locators Engine & Playwright QA Suite",
   "scripts": {
     "dev": "node --experimental-strip-types --experimental-sqlite app/server.ts",
@@ -12,6 +13,7 @@
     "heal:apply": "node --experimental-strip-types src/healing/auto-patch.ts",
     "qa:dashboard": "node --experimental-strip-types src/qa/build-dashboard.ts",
     "qa:all": "node --experimental-strip-types src/qa/run-all.ts",
+    "typecheck": "tsc --noEmit",
     "test:report": "playwright show-report"
   },
   "keywords": [
