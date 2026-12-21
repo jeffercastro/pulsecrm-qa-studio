@@ -2469,10 +2469,26 @@ export function renderAppPage(uiVersion: 'v1' | 'v2' = 'v1'): string {
         return;
       }
       const overlay = document.getElementById('cmd-palette');
-      if (!overlay.classList.contains('open')) return;
       if (e.key === 'Escape') {
-        closeCommandPalette();
-      } else if (e.key === 'ArrowDown') {
+        if (overlay.classList.contains('open')) {
+          closeCommandPalette();
+          return;
+        }
+        if (document.getElementById('client-modal').classList.contains('open')) {
+          closeClientModal();
+          return;
+        }
+        if (document.getElementById('rule-modal').classList.contains('open')) {
+          closeRuleModal();
+          return;
+        }
+        if (document.getElementById('notes-modal').classList.contains('open')) {
+          closeNotesModal();
+          return;
+        }
+      }
+      if (!overlay.classList.contains('open')) return;
+      if (e.key === 'ArrowDown') {
         e.preventDefault();
         if (cmdItems.length) {
           cmdSelectedIdx = (cmdSelectedIdx + 1) % cmdItems.length;
